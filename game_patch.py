@@ -1,0 +1,762 @@
+"""游戏程序文件补丁：版本校验、移动备份、二次确认与回滚。
+
+补丁点必须先在游戏程序上完成动态定位与验证，才能登记到 TARGETS。
+未登记补丁点时状态为 locked，任何文件都不会被修改。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import struct
+import subprocess
+import time
+
+from title_sites import GAME_FILE, GAME_SHA256, TITLE_SITES
+
+BACKUP_DIR_NAME = "_jinshu_backup"
+PROCESS_NAME = "jshyl5_game.exe"
+TOKEN_TTL = 300
+MAX_PATCHES = 64
+
+# 登记格式（确认补丁点后填入，当前为空表示功能锁定）：
+# {
+#     "id": "nick-chance",
+#     "label": "称号特效概率",
+#     "file": "jshyl5_win32.dll",
+#     "sha256": "<原始文件 SHA-256>",
+#     "patches": [
+#         {
+#             "offset": 0x1234,
+#             "expect": "74 05",
+#             "replace": "EB 05",
+#             "label": "通微显化：几率判定改为必定触发",
+#         },
+#     ],
+# }
+TARGETS: list[dict] = []
+
+_TOKENS: dict[str, dict] = {}
+
+
+class PatchError(RuntimeError):
+    """补丁流程中的可预期错误。"""
+
+
+def _sha256(blob: bytes) -> str:
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _stamp() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def _hex_bytes(text: str) -> bytes:
+    try:
+        return bytes.fromhex(text.replace(" ", ""))
+    except (TypeError, ValueError) as exc:
+        raise PatchError(f"补丁字节格式无效：{text!r}") from exc
+
+
+def _entry(target_id: str, manifest: list[dict] | None = None) -> dict:
+    for item in manifest if manifest is not None else TARGETS:
+        if item.get("id") == target_id:
+            return item
+    raise PatchError("未找到对应的补丁项目。")
+
+
+def _target_file(root: Path, entry: dict) -> Path:
+    name = str(entry.get("file", ""))
+    if not name or Path(name).name != name:
+        raise PatchError("补丁目标文件名无效。")
+    return Path(root) / name
+
+
+def _patches(entry: dict) -> list[dict]:
+    raw = entry.get("patches") or []
+    if len(raw) > MAX_PATCHES:
+        raise PatchError("补丁点数量超出上限。")
+    result = []
+    for patch in raw:
+        offset = patch.get("offset")
+        if not isinstance(offset, int) or offset < 0:
+            raise PatchError("补丁偏移无效。")
+        expect = _hex_bytes(patch.get("expect", ""))
+        replace = _hex_bytes(patch.get("replace", ""))
+        if not expect or len(expect) != len(replace):
+            raise PatchError("补丁替换字节长度不一致。")
+        result.append({
+            "offset": offset,
+            "expect": expect,
+            "replace": replace,
+            "label": str(patch.get("label", "")),
+        })
+    return result
+
+
+def game_running(name: str = PROCESS_NAME) -> bool:
+    try:
+        completed = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH"],
+            capture_output=True,
+            timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    raw = completed.stdout or b""
+    for encoding in ("mbcs", "oem", "utf-8"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except (UnicodeDecodeError, LookupError):
+            continue
+    else:
+        text = raw.decode("latin1", "ignore")
+    return name.lower() in text.lower()
+
+
+def _backup_root(root: Path) -> Path:
+    return Path(root) / BACKUP_DIR_NAME
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _records(root: Path, target_id: str) -> list[dict]:
+    directory = _backup_root(root)
+    if not directory.is_dir():
+        return []
+    items = []
+    for folder in directory.iterdir():
+        if not folder.is_dir():
+            continue
+        record = _read_json(folder / "record.json")
+        if not record or record.get("target") != target_id:
+            continue
+        backup = folder / str(record.get("backup", ""))
+        record["_dir"] = folder
+        record["_backup"] = backup
+        record["_valid"] = backup.is_file() and _sha256(backup.read_bytes()) == record.get("original_sha256")
+        items.append(record)
+    items.sort(key=lambda item: item.get("created", ""), reverse=True)
+    return items
+
+
+def _inspect(root: Path, entry: dict) -> dict:
+    patches = _patches(entry)
+    path = _target_file(root, entry)
+    item = {
+        "id": entry.get("id"),
+        "label": str(entry.get("label") or entry.get("id")),
+        "file": str(entry.get("file")),
+        "path": str(path),
+        "patches": len(patches),
+        "backupAvailable": bool(_records(root, entry.get("id"))),
+        "state": "locked",
+        "reason": "",
+        "patchLabels": [patch["label"] for patch in patches if patch["label"]],
+    }
+    if not patches:
+        item["reason"] = "补丁点尚未确认，功能保持锁定。"
+        return item
+    if not path.is_file():
+        item["state"] = "missing"
+        item["reason"] = "未找到目标文件。"
+        return item
+    blob = path.read_bytes()
+    digest = _sha256(blob)
+    original = str(entry.get("sha256", "")).lower()
+    applied = sum(
+        1 for patch in patches
+        if blob[patch["offset"]:patch["offset"] + len(patch["replace"])] == patch["replace"]
+    )
+    intact = all(
+        blob[patch["offset"]:patch["offset"] + len(patch["expect"])] == patch["expect"]
+        for patch in patches
+    )
+    if applied == len(patches):
+        item["state"] = "applied"
+        item["reason"] = "补丁已全部生效。"
+    elif digest != original:
+        item["state"] = "mismatch"
+        item["reason"] = "目标文件版本与补丁清单不符，已拒绝修改。"
+    elif intact:
+        item["state"] = "ready"
+        item["reason"] = "校验通过，可以应用。"
+    else:
+        item["state"] = "partial"
+        item["reason"] = "文件内容与预期不一致，已拒绝修改。"
+    return item
+
+
+def status(root: Path | str | None, manifest: list[dict] | None = None) -> dict:
+    if root is None:
+        return {"ok": False, "error": "未找到游戏目录，无法校验程序文件。"}
+    root = Path(root)
+    targets = manifest if manifest is not None else TARGETS
+    return {
+        "ok": True,
+        "root": str(root),
+        "running": game_running(),
+        "backupDir": str(_backup_root(root)),
+        "targets": [_inspect(root, entry) for entry in targets],
+    }
+
+
+def _consume(kind: str, root: Path, target_id: str, token: str):
+    record = _TOKENS.pop(str(token), None)
+    if (
+        not record
+        or record["kind"] != kind
+        or record["root"] != str(root)
+        or record["target"] != target_id
+    ):
+        raise PatchError("确认已失效，请重新发起操作。")
+    if time.time() - record["at"] > TOKEN_TTL:
+        raise PatchError("确认已超时，请重新发起操作。")
+
+
+def prepare(root: Path | str, target_id: str, action: str = "apply",
+            manifest: list[dict] | None = None) -> dict:
+    if action not in ("apply", "restore"):
+        raise PatchError("未知操作。")
+    root = Path(root)
+    entry = _entry(target_id, manifest)
+    item = _inspect(root, entry)
+    records = _records(root, target_id)
+    if action == "apply":
+        if item["state"] == "locked":
+            raise PatchError(item["reason"])
+        if item["state"] == "applied":
+            raise PatchError("补丁已经应用，无需重复修改。")
+        if item["state"] != "ready":
+            raise PatchError(item["reason"])
+    else:
+        if not records:
+            raise PatchError("没有可用的备份记录。")
+        if not records[0]["_valid"]:
+            raise PatchError("最新备份已损坏，无法回滚。")
+    token = secrets.token_hex(12)
+    _TOKENS[token] = {"kind": action, "root": str(root), "target": target_id, "at": time.time()}
+    return {
+        "ok": True,
+        "token": token,
+        "action": action,
+        "target": target_id,
+        "label": item["label"],
+        "file": item["path"],
+        "patchCount": item["patches"],
+        "patchLabels": item["patchLabels"],
+        "backupDir": str(_backup_root(root) / _stamp()) if action == "apply"
+        else str(records[0]["_dir"]),
+        "running": game_running(),
+        "warnings": [
+            "修改的是游戏程序文件，不是存档文件；改动对全局生效。",
+            "应用前会把原文件移动到备份目录，请勿手动删除备份。",
+            "补丁与当前游戏版本绑定，更新游戏后需要重新确认。",
+        ],
+    }
+
+
+def _write_atomic(path: Path, blob: bytes):
+    temp = path.with_name(path.name + ".jinshu-tmp")
+    try:
+        with open(temp, "wb") as handle:
+            handle.write(blob)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+
+
+def apply(root: Path | str, target_id: str, token: str,
+          manifest: list[dict] | None = None) -> dict:
+    root = Path(root)
+    _consume("apply", root, target_id, token)
+    if game_running():
+        raise PatchError("检测到游戏正在运行，请先退出游戏再修改。")
+    entry = _entry(target_id, manifest)
+    item = _inspect(root, entry)
+    if item["state"] != "ready":
+        raise PatchError(item["reason"])
+    patches = _patches(entry)
+    path = _target_file(root, entry)
+    original = path.read_bytes()
+    original_sha = _sha256(original)
+    patched = bytearray(original)
+    for patch in patches:
+        at = patch["offset"]
+        if patched[at:at + len(patch["expect"])] != patch["expect"]:
+            raise PatchError("补丁点内容与预期不符，已中止。")
+        patched[at:at + len(patch["replace"])] = patch["replace"]
+    patched = bytes(patched)
+    patched_sha = _sha256(patched)
+
+    folder = _backup_root(root) / _stamp()
+    folder.mkdir(parents=True, exist_ok=False)
+    backup = folder / path.name
+    shutil.move(str(path), str(backup))
+    if not backup.is_file() or _sha256(backup.read_bytes()) != original_sha:
+        raise PatchError("备份校验失败，已停止修改。")
+    try:
+        _write_atomic(path, patched)
+        if _sha256(path.read_bytes()) != patched_sha:
+            raise PatchError("写入后校验失败。")
+    except BaseException:
+        try:
+            if path.exists():
+                shutil.move(str(path), str(folder / f"failed-{path.name}"))
+            shutil.move(str(backup), str(path))
+        finally:
+            pass
+        raise
+    record = {
+        "schema": 1,
+        "target": target_id,
+        "label": item["label"],
+        "file": path.name,
+        "original_sha256": original_sha,
+        "patched_sha256": patched_sha,
+        "patches": [
+            {
+                "offset": patch["offset"],
+                "expect": patch["expect"].hex(" "),
+                "replace": patch["replace"].hex(" "),
+                "label": patch["label"],
+            }
+            for patch in patches
+        ],
+        "backup": backup.name,
+        "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    (folder / "record.json").write_text(
+        json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+    return {
+        "ok": True,
+        "file": str(path),
+        "backup": str(backup),
+        "patches": len(patches),
+        "message": "补丁已应用，原文件已移入备份目录。",
+    }
+
+
+def restore(root: Path | str, target_id: str, token: str,
+            manifest: list[dict] | None = None) -> dict:
+    root = Path(root)
+    _consume("restore", root, target_id, token)
+    if game_running():
+        raise PatchError("检测到游戏正在运行，请先退出游戏再回滚。")
+    entry = _entry(target_id, manifest)
+    records = _records(root, target_id)
+    if not records or not records[0]["_valid"]:
+        raise PatchError("没有可用的备份记录。")
+    record = records[0]
+    backup = record["_backup"]
+    path = _target_file(root, entry)
+    original_sha = record["original_sha256"]
+    if path.exists():
+        shutil.move(str(path), str(record["_dir"] / f"patched-{_stamp()}-{path.name}"))
+    try:
+        shutil.move(str(backup), str(path))
+        if _sha256(path.read_bytes()) != original_sha:
+            raise PatchError("回滚后校验失败。")
+    except BaseException:
+        if backup.exists():
+            try:
+                shutil.move(str(backup), str(path))
+            except OSError:
+                pass
+        raise
+    (record["_dir"] / "restore.json").write_text(
+        json.dumps({
+            "restored": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "file": path.name,
+            "sha256": original_sha,
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return {"ok": True, "file": str(path), "message": "已从备份恢复原文件。"}
+
+
+# ---------------------------------------------------------------------------
+# 称号特效概率：直接改写游戏程序里 Chance() 判定所加载的概率常量。
+#
+# 逆向结论（V5.60C / jshyl5_game.exe）：
+#   * 0x571540 = bool Chance(double percent)：rand()%1000/10 与 percent 比较。
+#   * 每个称号特效触发点形如  fld dword [常量] / fstp qword [esp] / call Chance。
+#   * 概率值是该 dword 浮点常量；要单独改动某个称号，就把它的
+#     fld 指令操作数改为指向 .rdata 空档里我们写入的私有浮点，互不影响。
+# ---------------------------------------------------------------------------
+
+TITLE_TARGET_ID = "nick-chance"
+TEXT_VA = 0x401000
+TEXT_RAW = 0x400
+RDATA_VA = 0x6D2000
+RDATA_RAW = 0x2D1000
+SCRATCH_VA = 0x6E2C80
+SCRATCH_RAW = 0x2E1C80
+SCRATCH_CAPACITY = 64
+DATA_VA = 0x6D1000
+DATA_RAW = 0x2D0200
+DATA_SIZE = 0xCD0
+CHECKSUM_VA = 0x6D13BC
+
+_TITLE_TOKENS: dict[str, dict] = {}
+
+
+def _va_to_off(va: int) -> int:
+    if TEXT_VA <= va < TEXT_VA + 0x2CFCE8:
+        return va - TEXT_VA + TEXT_RAW
+    if RDATA_VA <= va < RDATA_VA + 0x1BB48:
+        return va - RDATA_VA + RDATA_RAW
+    if DATA_VA <= va < DATA_VA + DATA_SIZE:
+        return va - DATA_VA + DATA_RAW
+    raise PatchError("内部错误：地址不在可写范围内。")
+
+
+def _repair_checksum(blob: bytearray) -> None:
+    """同步游戏自校验值：整个文件字节和去掉该 4 字节字段后，写回该字段。"""
+    off = _va_to_off(CHECKSUM_VA)
+    rest = sum(blob) - sum(blob[off:off + 4])
+    struct.pack_into("<I", blob, off, rest & 0xFFFFFFFF)
+
+
+def _read_float(blob: bytes, va: int) -> float:
+    return struct.unpack_from("<f", blob, _va_to_off(va))[0]
+
+
+def _fld_operand(blob: bytes, fld_va: int) -> int:
+    off = _va_to_off(fld_va)
+    if blob[off:off + 2] != b"\xD9\x05":
+        raise PatchError("补丁点结构不符，可能不是当前游戏版本。")
+    return struct.unpack_from("<I", blob, off + 2)[0]
+
+
+def _fadd_operand(blob: bytes, fadd_va: int) -> int:
+    """累加型概率点：fadd dword ptr [常量]（D8 05 imm32）。"""
+    off = _va_to_off(fadd_va)
+    if blob[off:off + 2] != b"\xD8\x05":
+        raise PatchError("补丁点结构不符，可能不是当前游戏版本。")
+    return struct.unpack_from("<I", blob, off + 2)[0]
+
+
+def _imm_offset(blob: bytes, imm_va: int) -> int:
+    """整数概率初始化点：mov dword ptr [eax], imm32（C7 00 imm32）。"""
+    off = _va_to_off(imm_va)
+    if blob[off:off + 2] != b"\xC7\x00":
+        raise PatchError("补丁点结构不符，可能不是当前游戏版本。")
+    return off
+
+
+def _target_path(root: Path) -> Path:
+    return Path(root) / GAME_FILE
+
+
+def title_catalog(root: Path | str) -> dict:
+    """列出已被逆向定位的称号、其当前概率与默认概率。"""
+    root = Path(root)
+    path = _target_path(root)
+    if not path.is_file():
+        return {"ok": False, "error": "未找到 jshyl5_game.exe。"}
+    blob = path.read_bytes()
+    digest = _sha256(blob)
+    patched = digest != GAME_SHA256
+    if len(blob) != 3100160:
+        return {"ok": False, "error": "游戏程序大小与预期不符，已拒绝修改。"}
+    items = []
+    for tid in sorted(TITLE_SITES):
+        info = TITLE_SITES[tid]
+        site = info["sites"][0]
+        try:
+            if "imm" in site:
+                off = _imm_offset(blob, site["imm"])
+                current = struct.unpack_from("<I", blob, off + 2)[0]
+            elif "fadd" in site:
+                operand = _fadd_operand(blob, site["fadd"])
+                current = int(round(_read_float(blob, operand)))
+            else:
+                operand = _fld_operand(blob, site["fld"])
+                current = int(round(_read_float(blob, operand)))
+        except (PatchError, struct.error):
+            current = info["default"]
+        items.append({
+            "id": tid,
+            "name": info["name"],
+            "desc": info.get("desc", ""),
+            "default": info["default"],
+            "current": max(0, min(100, current)),
+            "sites": len(info["sites"]),
+        })
+    return {
+        "ok": True,
+        "file": str(path),
+        "patched": patched,
+        "backupAvailable": bool(_records(root, TITLE_TARGET_ID)),
+        "running": game_running(),
+        "titles": items,
+    }
+
+
+def _title_patches(blob: bytes, settings: dict[int, int]):
+    """根据 {称号编号: 百分比} 生成偏移补丁列表与变更摘要。"""
+    patches = []
+    changes = []
+    slot = 0
+    shared: dict[tuple[str, int], tuple[int, int]] = {}
+    for tid in sorted(settings):
+        pct = settings[tid]
+        if tid not in TITLE_SITES:
+            raise PatchError(f"称号 #{tid} 不在可修改列表中。")
+        if not isinstance(pct, int) or not 0 <= pct <= 100:
+            raise PatchError("概率必须是 0 到 100 之间的整数。")
+        if slot >= SCRATCH_CAPACITY:
+            raise PatchError("一次修改的称号过多，请分批应用。")
+        scratch_va = SCRATCH_VA + slot * 4
+        scratch_off = SCRATCH_RAW + slot * 4
+        slot += 1
+        payload = struct.pack("<f", float(pct))
+        patches.append({
+            "offset": scratch_off,
+            "expect": b"\x00\x00\x00\x00",
+            "replace": payload,
+            "label": f"{TITLE_SITES[tid]['name']} 私有概率常量",
+        })
+        for site in TITLE_SITES[tid]["sites"]:
+            if "imm" in site:
+                key = ("imm", site["imm"])
+            elif "fadd" in site:
+                key = ("fadd", site["fadd"])
+            else:
+                key = ("fld", site["fld"])
+            if key in shared:
+                owner, owner_pct = shared[key]
+                if owner_pct != pct:
+                    raise PatchError(
+                        f"称号「{TITLE_SITES[owner]['name']}」与「{TITLE_SITES[tid]['name']}」"
+                        "共用同一判定点，概率必须设置为相同值。"
+                    )
+                continue
+            shared[key] = (tid, pct)
+            if "imm" in site:
+                off = _imm_offset(blob, site["imm"])
+                expect = blob[off:off + 6]
+                patches.append({
+                    "offset": off,
+                    "expect": expect,
+                    "replace": b"\xC7\x00" + struct.pack("<I", pct),
+                    "label": f"{TITLE_SITES[tid]['name']} 概率常量",
+                })
+                continue
+            if "fadd" in site:
+                off = _va_to_off(site["fadd"])
+                expect = blob[off:off + 6]
+                if expect[:2] != b"\xD8\x05":
+                    raise PatchError("补丁点结构不符，已中止。")
+                patches.append({
+                    "offset": off,
+                    "expect": expect,
+                    "replace": b"\xD8\x05" + struct.pack("<I", scratch_va),
+                    "label": f"{TITLE_SITES[tid]['name']} 概率累加",
+                })
+                continue
+            off = _va_to_off(site["fld"])
+            expect = blob[off:off + 6]
+            if expect[:2] != b"\xD9\x05":
+                raise PatchError("补丁点结构不符，已中止。")
+            patches.append({
+                "offset": off,
+                "expect": expect,
+                "replace": b"\xD9\x05" + struct.pack("<I", scratch_va),
+                "label": f"{TITLE_SITES[tid]['name']} 概率判定",
+            })
+        changes.append({
+            "id": tid,
+            "name": TITLE_SITES[tid]["name"],
+            "from": TITLE_SITES[tid]["default"],
+            "to": pct,
+        })
+
+    # 关闭游戏自校验：把“校验失败才报错”的条件跳转改为无条件跳到成功分支
+    selfcheck_off = _va_to_off(0x54D35F)
+    selfcheck_expect = blob[selfcheck_off:selfcheck_off + 6]
+    if selfcheck_expect != b"\x0F\x84\xC9\xFE\xFF\xFF":
+        raise PatchError("游戏自校验点结构不符，已中止。")
+    patches.append({
+        "offset": selfcheck_off,
+        "expect": selfcheck_expect,
+        "replace": b"\xE9\xCA\xFE\xFF\xFF\x90",
+        "label": "关闭游戏自校验",
+    })
+    return patches, changes
+
+
+def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
+    """校验并暂存一次称号概率修改，返回确认令牌。"""
+    if action not in ("apply", "restore"):
+        raise PatchError("未知操作。")
+    root = Path(root)
+    path = _target_path(root)
+    if action == "restore":
+        records = _records(root, TITLE_TARGET_ID)
+        if not records or not records[0]["_valid"]:
+            raise PatchError("没有可用的备份记录，无法回滚。")
+        token = secrets.token_hex(12)
+        _TITLE_TOKENS[token] = {"kind": "title-restore", "root": str(root), "at": time.time()}
+        return {
+            "ok": True,
+            "token": token,
+            "action": "restore",
+            "target": TITLE_TARGET_ID,
+            "file": str(path),
+            "changes": [],
+            "patchCount": 0,
+            "backupDir": str(records[0]["_dir"]),
+            "running": game_running(),
+            "warnings": ["回滚会用备份覆盖当前游戏程序。"],
+        }
+    if not isinstance(settings, dict):
+        raise PatchError("修改参数无效。")
+    try:
+        normalized = {int(k): int(v) for k, v in settings.items()}
+    except (TypeError, ValueError) as exc:
+        raise PatchError("修改参数无效。") from exc
+    normalized = {k: v for k, v in normalized.items() if v != TITLE_SITES.get(k, {}).get("default")}
+    if not normalized:
+        raise PatchError("没有需要应用的改动（所选概率与默认值相同）。")
+    if not path.is_file():
+        raise PatchError("未找到 jshyl5_game.exe。")
+    blob = path.read_bytes()
+    if _sha256(blob) != GAME_SHA256:
+        raise PatchError("游戏程序已被改动或版本不符，请先回滚到原始文件。")
+    patches, changes = _title_patches(blob, normalized)
+    token = secrets.token_hex(12)
+    _TITLE_TOKENS[token] = {
+        "kind": "title-apply",
+        "root": str(root),
+        "at": time.time(),
+        "patches": patches,
+        "changes": changes,
+    }
+    return {
+        "ok": True,
+        "token": token,
+        "action": "apply",
+        "target": TITLE_TARGET_ID,
+        "file": str(path),
+        "changes": changes,
+        "patchCount": len(patches),
+        "backupDir": str(_backup_root(root) / _stamp()),
+        "running": game_running(),
+        "warnings": [
+            "修改的是游戏程序文件（不是存档），对所有存档全局生效。",
+            "只会改写列表中这些称号的概率判定，其它称号保持原样。",
+            "应用前会把原程序移动到备份目录，请勿手动删除备份。",
+        ],
+    }
+
+
+def _consume_title(root: Path, token: str) -> dict:
+    record = _TITLE_TOKENS.pop(str(token), None)
+    if not record or record["root"] != str(root):
+        raise PatchError("确认已失效，请重新发起操作。")
+    if time.time() - record["at"] > TOKEN_TTL:
+        raise PatchError("确认已超时，请重新发起操作。")
+    return record
+
+
+def title_apply(root: Path | str, token: str) -> dict:
+    root = Path(root)
+    record = _consume_title(root, token)
+    if record["kind"] != "title-apply":
+        raise PatchError("操作类型不匹配。")
+    if game_running():
+        raise PatchError("检测到游戏正在运行，请先退出游戏再修改。")
+    path = _target_path(root)
+    original = path.read_bytes()
+    if _sha256(original) != GAME_SHA256:
+        raise PatchError("游戏程序已被改动，已中止。")
+    patched = bytearray(original)
+    for patch in record["patches"]:
+        at = patch["offset"]
+        if patched[at:at + len(patch["expect"])] != patch["expect"]:
+            raise PatchError("补丁点内容与预期不符，已中止。")
+        patched[at:at + len(patch["replace"])] = patch["replace"]
+    _repair_checksum(patched)
+    patched = bytes(patched)
+
+    folder = _backup_root(root) / _stamp()
+    folder.mkdir(parents=True, exist_ok=False)
+    backup = folder / path.name
+    shutil.move(str(path), str(backup))
+    if not backup.is_file() or _sha256(backup.read_bytes()) != GAME_SHA256:
+        raise PatchError("备份校验失败，已停止修改。")
+    try:
+        _write_atomic(path, patched)
+        if _sha256(path.read_bytes()) != _sha256(patched):
+            raise PatchError("写入后校验失败。")
+    except BaseException:
+        try:
+            if path.exists():
+                shutil.move(str(path), str(folder / f"failed-{path.name}"))
+            shutil.move(str(backup), str(path))
+        finally:
+            pass
+        raise
+    (folder / "record.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "target": TITLE_TARGET_ID,
+            "label": "称号特效概率",
+            "file": path.name,
+            "original_sha256": GAME_SHA256,
+            "patched_sha256": _sha256(patched),
+            "changes": record["changes"],
+            "backup": backup.name,
+            "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return {
+        "ok": True,
+        "file": str(path),
+        "backup": str(backup),
+        "changes": record["changes"],
+        "message": "称号概率已应用，原程序已移入备份目录。",
+    }
+
+
+def title_restore(root: Path | str, token: str) -> dict:
+    root = Path(root)
+    record = _consume_title(root, token)
+    if record["kind"] != "title-restore":
+        raise PatchError("操作类型不匹配。")
+    if game_running():
+        raise PatchError("检测到游戏正在运行，请先退出游戏再回滚。")
+    records = _records(root, TITLE_TARGET_ID)
+    if not records or not records[0]["_valid"]:
+        raise PatchError("没有可用的备份记录。")
+    path = _target_path(root)
+    latest = records[0]
+    backup = latest["_backup"]
+    if path.exists():
+        shutil.move(str(path), str(latest["_dir"] / f"patched-{_stamp()}-{path.name}"))
+    shutil.move(str(backup), str(path))
+    if _sha256(path.read_bytes()) != GAME_SHA256:
+        raise PatchError("回滚后校验失败。")
+    return {"ok": True, "file": str(path), "message": "已恢复原始游戏程序。"}
