@@ -34,10 +34,12 @@ const titles = computed(() => {
 const changed = computed(() => {
   const out = {}
   for (const t of allTitles.value) {
-    const raw = edits.value[t.id]
-    if (raw === undefined || raw === null || raw === '') continue
-    const n = Number(raw)
-    if (Number.isInteger(n) && n >= 0 && n <= 100 && n !== t.default) out[t.id] = n
+    for (const s of t.siteList || []) {
+      const raw = edits.value[s.key]
+      if (raw === undefined || raw === null || raw === '') continue
+      const n = Number(raw)
+      if (Number.isInteger(n) && n >= 0 && n <= 100 && n !== s.default) out[s.key] = n
+    }
   }
   return out
 })
@@ -65,7 +67,9 @@ async function refresh() {
     }
     catalog.value = res
     const next = {}
-    for (const t of res.titles || []) next[t.id] = t.default
+    for (const t of res.titles || []) {
+      for (const s of t.siteList || []) next[s.key] = s.default
+    }
     edits.value = next
   } catch (err) {
     error.value = String(err)
@@ -83,12 +87,16 @@ watch(
   },
 )
 
-function setPreset(id, value) {
-  edits.value = { ...edits.value, [id]: value }
+function setPreset(key, value) {
+  edits.value = { ...edits.value, [key]: value }
 }
 
-function rowInput(id) {
-  const raw = edits.value[id]
+function setEdit(key, value) {
+  edits.value = { ...edits.value, [key]: value }
+}
+
+function rowInput(key) {
+  const raw = edits.value[key]
   return raw === undefined || raw === null ? '' : raw
 }
 
@@ -206,7 +214,7 @@ function backToStatus() {
                   type="search"
                   placeholder="搜索称号名称 / 编号 / 说明"
                 />
-                <span class="patch-count">共 {{ allTitles.length }} 个可改称号 · 已改 {{ changeCount }}</span>
+                <span class="patch-count">共 {{ allTitles.length }} 个可改称号 · 已改 {{ changeCount }} 处</span>
               </div>
 
               <div class="patch-scroll">
@@ -217,29 +225,33 @@ function backToStatus() {
                       <p class="title-desc">{{ t.desc }}</p>
                     </div>
                     <div class="title-prob">
-                      <span class="title-now">{{ t.current }}%</span>
-                      <span class="title-sites">{{ t.sites }} 处判定</span>
+                      <span class="title-sites">{{ t.siteList.length }} 处判定</span>
                     </div>
                   </div>
-                  <div class="title-controls">
+                  <div
+                    v-for="s in t.siteList"
+                    :key="s.key"
+                    class="title-controls"
+                  >
+                    <span class="site-label">{{ s.label }}</span>
                     <input
                       class="title-input"
                       type="number"
                       min="0"
                       max="100"
                       step="5"
-                      :value="rowInput(t.id)"
-                      @input="edits = { ...edits, [t.id]: $event.target.value }"
+                      :value="rowInput(s.key)"
+                      @input="setEdit(s.key, $event.target.value)"
                     />
                     <span class="title-pct">%</span>
                     <button
                       v-for="p in PRESETS"
                       :key="p"
                       class="btn tiny ghost preset"
-                      :class="{ active: Number(rowInput(t.id)) === p }"
-                      @click="setPreset(t.id, p)"
+                      :class="{ active: Number(rowInput(s.key)) === p }"
+                      @click="setPreset(s.key, p)"
                     >{{ p }}</button>
-                    <span class="title-default">默认 {{ t.default }}%</span>
+                    <span class="title-default">原值 {{ s.default }}%</span>
                   </div>
                 </article>
                 <p v-if="!titles.length" class="patch-note">没有匹配的称号。</p>
@@ -251,11 +263,11 @@ function backToStatus() {
                   :disabled="busy || !changeCount"
                   @click="prepareApply"
                 >
-                  应用修改（{{ changeCount }}）
+                  应用修改（{{ changeCount }} 处）
                 </button>
               </div>
               <p class="patch-foot">
-                只改列表中这些称号的概率判定，其它称号不变。修改对全部存档全局生效，并随游戏版本绑定。
+                只改所选称号的所选判定点，其它判定点保持原样。修改对全部存档全局生效，并随游戏版本绑定。
               </p>
             </template>
           </template>
@@ -268,16 +280,16 @@ function backToStatus() {
               <dt>目标文件</dt>
               <dd>{{ pending.file }}</dd>
               <template v-if="pending.action === 'apply'">
-                <dt>修改点数</dt>
-                <dd>{{ pending.patchCount }} 处</dd>
+                <dt>修改判定点</dt>
+                <dd>{{ pending.siteCount }} 处</dd>
               </template>
               <dt>备份位置</dt>
               <dd>{{ pending.backupDir }}</dd>
             </dl>
 
             <ul v-if="pending.changes && pending.changes.length" class="patch-list">
-              <li v-for="c in pending.changes" :key="c.id">
-                {{ c.name }}：{{ c.from }}% → {{ c.to }}%
+              <li v-for="c in pending.changes" :key="c.key">
+                {{ c.name }}<template v-if="c.label"> · {{ c.label }}</template>：{{ c.from }}% → {{ c.to }}%
               </li>
             </ul>
 
@@ -448,13 +460,6 @@ function backToStatus() {
   text-align: right;
 }
 
-.title-now {
-  display: block;
-  font-family: var(--display);
-  font-size: 16px;
-  color: #7a5a1e;
-}
-
 .title-sites {
   font-size: 10.5px;
   color: var(--ink-faint);
@@ -462,9 +467,17 @@ function backToStatus() {
 
 .title-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin-top: 8px;
+}
+
+.site-label {
+  flex: 0 0 132px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-soft);
 }
 
 .title-input {

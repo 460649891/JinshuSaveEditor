@@ -17,7 +17,7 @@ import struct
 import subprocess
 import time
 
-from title_sites import GAME_FILE, GAME_SHA256, TITLE_SITES
+from title_sites import GAME_FILE, GAME_SHA256, SITE_LABELS, TITLE_SITES
 
 BACKUP_DIR_NAME = "_jinshu_backup"
 PROCESS_NAME = "jshyl5_game.exe"
@@ -468,6 +468,64 @@ def _target_path(root: Path) -> Path:
     return Path(root) / GAME_FILE
 
 
+def _site_label(tid: int, index: int, site: dict, total: int) -> str:
+    label = SITE_LABELS.get((tid, index))
+    if label:
+        return label
+    return "触发概率" if total == 1 else f"判定点 {index + 1}"
+
+
+def _site_key(site: dict) -> tuple[str, int]:
+    if "imm" in site:
+        return "imm", site["imm"]
+    if "fadd" in site:
+        return "fadd", site["fadd"]
+    return "fld", site["fld"]
+
+
+def _site_value(blob: bytes, site: dict, fallback: int) -> int:
+    try:
+        if "imm" in site:
+            off = _imm_offset(blob, site["imm"])
+            return struct.unpack_from("<I", blob, off + 2)[0]
+        if "fadd" in site:
+            operand = _fadd_operand(blob, site["fadd"])
+            return int(round(_read_float(blob, operand)))
+        operand = _fld_operand(blob, site["fld"])
+        return int(round(_read_float(blob, operand)))
+    except (PatchError, struct.error):
+        return fallback
+
+
+def _parse_title_settings(settings) -> list[tuple[int, int | None, int]]:
+    if not isinstance(settings, dict) or not settings:
+        raise PatchError("修改参数无效。")
+    parsed = []
+    for key, value in settings.items():
+        text = str(key)
+        try:
+            if ":" in text:
+                tid_text, index_text = text.split(":", 1)
+                tid = int(tid_text)
+                index = int(index_text)
+            else:
+                tid = int(text)
+                index = None
+            pct = int(value)
+        except (TypeError, ValueError) as exc:
+            raise PatchError(f"修改参数无效：{key!r}") from exc
+        if tid not in TITLE_SITES:
+            raise PatchError(f"称号 #{tid} 不在可修改列表中。")
+        sites = TITLE_SITES[tid]["sites"]
+        if index is not None and not 0 <= index < len(sites):
+            raise PatchError(f"称号 #{tid} 的判定点编号无效。")
+        if not 0 <= pct <= 100:
+            raise PatchError("概率必须是 0 到 100 之间的整数。")
+        parsed.append((tid, index, pct))
+    parsed.sort(key=lambda item: (item[0], -1 if item[1] is None else item[1]))
+    return parsed
+
+
 def title_catalog(root: Path | str) -> dict:
     """列出已被逆向定位的称号、其当前概率与默认概率。"""
     root = Path(root)
@@ -482,26 +540,28 @@ def title_catalog(root: Path | str) -> dict:
     items = []
     for tid in sorted(TITLE_SITES):
         info = TITLE_SITES[tid]
-        site = info["sites"][0]
-        try:
-            if "imm" in site:
-                off = _imm_offset(blob, site["imm"])
-                current = struct.unpack_from("<I", blob, off + 2)[0]
-            elif "fadd" in site:
-                operand = _fadd_operand(blob, site["fadd"])
-                current = int(round(_read_float(blob, operand)))
-            else:
-                operand = _fld_operand(blob, site["fld"])
-                current = int(round(_read_float(blob, operand)))
-        except (PatchError, struct.error):
-            current = info["default"]
+        site_list = []
+        first_current = None
+        for index, site in enumerate(info["sites"]):
+            current = max(0, min(100, _site_value(blob, site, info["default"])))
+            if first_current is None:
+                first_current = current
+            site_list.append({
+                "index": index,
+                "key": f"{tid}:{index}",
+                "label": _site_label(tid, index, site, len(info["sites"])),
+                "kind": _site_key(site)[0],
+                "current": current,
+                "default": current if not patched else site.get("default", info["default"]),
+            })
         items.append({
             "id": tid,
             "name": info["name"],
             "desc": info.get("desc", ""),
             "default": info["default"],
-            "current": max(0, min(100, current)),
+            "current": first_current if first_current is not None else info["default"],
             "sites": len(info["sites"]),
+            "siteList": site_list,
         })
     return {
         "ok": True,
@@ -513,46 +573,37 @@ def title_catalog(root: Path | str) -> dict:
     }
 
 
-def _title_patches(blob: bytes, settings: dict[int, int]):
-    """根据 {称号编号: 百分比} 生成偏移补丁列表与变更摘要。"""
+def _title_patches(blob: bytes, settings):
+    """按 {称号编号: 百分比} 或 {"称号编号:判定点序号": 百分比} 生成补丁。"""
     patches = []
     changes = []
     slot = 0
-    shared: dict[tuple[str, int], tuple[int, int]] = {}
-    for tid in sorted(settings):
-        pct = settings[tid]
-        if tid not in TITLE_SITES:
-            raise PatchError(f"称号 #{tid} 不在可修改列表中。")
-        if not isinstance(pct, int) or not 0 <= pct <= 100:
-            raise PatchError("概率必须是 0 到 100 之间的整数。")
-        if slot >= SCRATCH_CAPACITY:
-            raise PatchError("一次修改的称号过多，请分批应用。")
-        scratch_va = SCRATCH_VA + slot * 4
-        scratch_off = SCRATCH_RAW + slot * 4
-        slot += 1
-        payload = struct.pack("<f", float(pct))
-        patches.append({
-            "offset": scratch_off,
-            "expect": b"\x00\x00\x00\x00",
-            "replace": payload,
-            "label": f"{TITLE_SITES[tid]['name']} 私有概率常量",
-        })
-        for site in TITLE_SITES[tid]["sites"]:
-            if "imm" in site:
-                key = ("imm", site["imm"])
-            elif "fadd" in site:
-                key = ("fadd", site["fadd"])
-            else:
-                key = ("fld", site["fld"])
+    shared: dict[tuple[str, int], tuple[int, int, int]] = {}
+    for tid, index, pct in _parse_title_settings(settings):
+        info = TITLE_SITES[tid]
+        sites = info["sites"]
+        indices = [index] if index is not None else range(len(sites))
+        for i in indices:
+            site = sites[i]
+            key = _site_key(site)
+            label = _site_label(tid, i, site, len(sites))
+            from_value = _site_value(blob, site, info["default"])
+            if pct == from_value:
+                continue
             if key in shared:
-                owner, owner_pct = shared[key]
+                owner_tid, owner_index, owner_pct = shared[key]
                 if owner_pct != pct:
+                    owner_label = _site_label(
+                        owner_tid, owner_index,
+                        TITLE_SITES[owner_tid]["sites"][owner_index],
+                        len(TITLE_SITES[owner_tid]["sites"]),
+                    )
                     raise PatchError(
-                        f"称号「{TITLE_SITES[owner]['name']}」与「{TITLE_SITES[tid]['name']}」"
+                        f"称号「{TITLE_SITES[owner_tid]['name']} · {owner_label}」与「{info['name']} · {label}」"
                         "共用同一判定点，概率必须设置为相同值。"
                     )
                 continue
-            shared[key] = (tid, pct)
+            shared[key] = (tid, i, pct)
             if "imm" in site:
                 off = _imm_offset(blob, site["imm"])
                 expect = blob[off:off + 6]
@@ -560,37 +611,50 @@ def _title_patches(blob: bytes, settings: dict[int, int]):
                     "offset": off,
                     "expect": expect,
                     "replace": b"\xC7\x00" + struct.pack("<I", pct),
-                    "label": f"{TITLE_SITES[tid]['name']} 概率常量",
+                    "label": f"{info['name']} · {label} 概率常量",
                 })
-                continue
-            if "fadd" in site:
-                off = _va_to_off(site["fadd"])
-                expect = blob[off:off + 6]
-                if expect[:2] != b"\xD8\x05":
-                    raise PatchError("补丁点结构不符，已中止。")
+            else:
+                if slot >= SCRATCH_CAPACITY:
+                    raise PatchError("一次修改的判定点过多，请分批应用。")
+                scratch_va = SCRATCH_VA + slot * 4
+                scratch_off = SCRATCH_RAW + slot * 4
+                slot += 1
                 patches.append({
-                    "offset": off,
-                    "expect": expect,
-                    "replace": b"\xD8\x05" + struct.pack("<I", scratch_va),
-                    "label": f"{TITLE_SITES[tid]['name']} 概率累加",
+                    "offset": scratch_off,
+                    "expect": b"\x00\x00\x00\x00",
+                    "replace": struct.pack("<f", float(pct)),
+                    "label": f"{info['name']} · {label} 私有概率常量",
                 })
-                continue
-            off = _va_to_off(site["fld"])
-            expect = blob[off:off + 6]
-            if expect[:2] != b"\xD9\x05":
-                raise PatchError("补丁点结构不符，已中止。")
-            patches.append({
-                "offset": off,
-                "expect": expect,
-                "replace": b"\xD9\x05" + struct.pack("<I", scratch_va),
-                "label": f"{TITLE_SITES[tid]['name']} 概率判定",
+                if "fadd" in site:
+                    off = _va_to_off(site["fadd"])
+                    expect = blob[off:off + 6]
+                    if expect[:2] != b"\xD8\x05":
+                        raise PatchError("补丁点结构不符，已中止。")
+                    patches.append({
+                        "offset": off,
+                        "expect": expect,
+                        "replace": b"\xD8\x05" + struct.pack("<I", scratch_va),
+                        "label": f"{info['name']} · {label} 概率累加",
+                    })
+                else:
+                    off = _va_to_off(site["fld"])
+                    expect = blob[off:off + 6]
+                    if expect[:2] != b"\xD9\x05":
+                        raise PatchError("补丁点结构不符，已中止。")
+                    patches.append({
+                        "offset": off,
+                        "expect": expect,
+                        "replace": b"\xD9\x05" + struct.pack("<I", scratch_va),
+                        "label": f"{info['name']} · {label} 概率判定",
+                    })
+            changes.append({
+                "key": f"{tid}:{i}",
+                "id": tid,
+                "name": info["name"],
+                "label": label,
+                "from": from_value,
+                "to": pct,
             })
-        changes.append({
-            "id": tid,
-            "name": TITLE_SITES[tid]["name"],
-            "from": TITLE_SITES[tid]["default"],
-            "to": pct,
-        })
 
     # 关闭游戏自校验：把“校验失败才报错”的条件跳转改为无条件跳到成功分支
     selfcheck_off = _va_to_off(0x54D35F)
@@ -630,21 +694,16 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
             "running": game_running(),
             "warnings": ["回滚会用备份覆盖当前游戏程序。"],
         }
-    if not isinstance(settings, dict):
+    if not isinstance(settings, dict) or not settings:
         raise PatchError("修改参数无效。")
-    try:
-        normalized = {int(k): int(v) for k, v in settings.items()}
-    except (TypeError, ValueError) as exc:
-        raise PatchError("修改参数无效。") from exc
-    normalized = {k: v for k, v in normalized.items() if v != TITLE_SITES.get(k, {}).get("default")}
-    if not normalized:
-        raise PatchError("没有需要应用的改动（所选概率与默认值相同）。")
     if not path.is_file():
         raise PatchError("未找到 jshyl5_game.exe。")
     blob = path.read_bytes()
     if _sha256(blob) != GAME_SHA256:
         raise PatchError("游戏程序已被改动或版本不符，请先回滚到原始文件。")
-    patches, changes = _title_patches(blob, normalized)
+    patches, changes = _title_patches(blob, settings)
+    if not changes:
+        raise PatchError("没有需要应用的改动（所选概率与原值相同）。")
     token = secrets.token_hex(12)
     _TITLE_TOKENS[token] = {
         "kind": "title-apply",
@@ -661,11 +720,12 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
         "file": str(path),
         "changes": changes,
         "patchCount": len(patches),
+        "siteCount": len(changes),
         "backupDir": str(_backup_root(root) / _stamp()),
         "running": game_running(),
         "warnings": [
             "修改的是游戏程序文件（不是存档），对所有存档全局生效。",
-            "只会改写列表中这些称号的概率判定，其它称号保持原样。",
+            "只会改写所选称号的所选判定点，其它判定点保持原样。",
             "应用前会把原程序移动到备份目录，请勿手动删除备份。",
         ],
     }
