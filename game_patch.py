@@ -794,7 +794,7 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
         raise PatchError("游戏程序已被改动或版本不符，请先回滚到原始文件。")
     patches, changes = _title_patches(blob, settings)
     if not changes:
-        raise PatchError("没有需要应用的改动（所选概率/隐藏条件与原值相同）。")
+        raise PatchError("没有需要应用的改动（所选概率与原值相同）。")
     site_count = sum(1 for change in changes if change.get("kind") == "pct")
     gate_count = sum(1 for change in changes if change.get("kind") == "gate")
     token = secrets.token_hex(12)
@@ -820,8 +820,7 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
         "running": game_running(),
         "warnings": [
             "修改的是游戏程序文件（不是存档），对所有存档全局生效。",
-            "只会改写所选称号的所选判定点/隐藏条件，其它内容保持原样。",
-            "隐藏条件属于非原版改动；取消隐藏条件需先回滚再重新设置。",
+            "只会改写所选称号的所选判定点，其它内容保持原样。",
             "应用前会把原程序移动到备份目录，请勿手动删除备份。",
         ],
     }
@@ -893,7 +892,7 @@ def title_apply(root: Path | str, token: str) -> dict:
         "file": str(path),
         "backup": str(backup),
         "changes": record["changes"],
-        "message": "称号概率/隐藏条件已应用，原程序已移入备份目录。",
+        "message": "称号概率已应用，原程序已移入备份目录。",
     }
 
 

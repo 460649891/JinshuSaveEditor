@@ -211,7 +211,7 @@ function backToStatus() {
             </p>
 
             <p v-if="catalog.patched" class="patch-warn">
-              当前程序已应用过称号概率或隐藏条件修改。如需再次调整，请先回滚到原始文件。
+              当前程序已应用过称号概率修改。如需再次调整，请先回滚到原始文件。
             </p>
 
             <div v-if="catalog.patched" class="patch-bar">
@@ -228,7 +228,7 @@ function backToStatus() {
                   type="search"
                   placeholder="搜索称号名称 / 编号 / 说明"
                 />
-                <span class="patch-count">共 {{ allTitles.length }} 个可改称号 · 已改 {{ changeCount }} 处</span>
+                <span class="patch-count">共 {{ allTitles.length }} 个称号 · 已改 {{ changeCount }} 处</span>
               </div>
 
               <div class="patch-scroll">
@@ -240,7 +240,7 @@ function backToStatus() {
                       <p v-for="note in t.notes || []" :key="note" class="title-note">{{ note }}</p>
                     </div>
                     <div class="title-prob">
-                      <span class="title-sites">{{ t.siteList.length }} 处判定</span>
+                      <span class="title-sites">{{ t.siteList.length ? t.siteList.length + ' 处判定' : '暂不支持' }}</span>
                     </div>
                   </div>
                   <div
@@ -297,7 +297,7 @@ function backToStatus() {
                 </button>
               </div>
               <p class="patch-foot">
-                只改所选称号的所选判定点/隐藏条件，其它内容保持原样。修改对全部存档全局生效，并随游戏版本绑定。
+                只改所选称号的所选判定点，其它内容保持原样。修改对全部存档全局生效，并随游戏版本绑定。
               </p>
             </template>
           </template>
@@ -311,7 +311,7 @@ function backToStatus() {
               <dd>{{ pending.file }}</dd>
               <template v-if="pending.action === 'apply'">
                 <dt>修改内容</dt>
-                <dd>{{ pending.changeCount }} 处（判定点 {{ pending.siteCount }} · 隐藏条件 {{ pending.gateCount }}）</dd>
+                <dd>{{ pending.changeCount }} 处（判定点 {{ pending.siteCount }}）</dd>
               </template>
               <dt>备份位置</dt>
               <dd>{{ pending.backupDir }}</dd>
