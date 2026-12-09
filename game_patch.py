@@ -155,7 +155,7 @@ def _records(root: Path, target_id: str) -> list[dict]:
         record["_backup"] = backup
         record["_valid"] = backup.is_file() and _sha256(backup.read_bytes()) == record.get("original_sha256")
         items.append(record)
-    items.sort(key=lambda item: item.get("created", ""), reverse=True)
+    items.sort(key=lambda item: (item.get("created", ""), item["_dir"].name), reverse=True)
     return items
 
 
@@ -585,6 +585,7 @@ def title_catalog(root: Path | str) -> dict:
                 "key": f"{tid}:{index}",
                 "label": _site_label(tid, index, site, len(info["sites"])),
                 "kind": _site_key(site)[0],
+                "unit": site.get("unit", "%"),
                 "current": current,
                 "default": current if not patched else site.get("default", info["default"]),
             })
@@ -709,6 +710,7 @@ def _title_patches(blob: bytes, settings):
                 "id": tid,
                 "name": info["name"],
                 "label": label,
+                "unit": site.get("unit", "%"),
                 "from": from_value,
                 "to": pct,
             })

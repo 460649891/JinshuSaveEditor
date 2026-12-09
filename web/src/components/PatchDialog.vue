@@ -258,7 +258,7 @@ function backToStatus() {
                       :value="rowInput(s.key)"
                       @input="setEdit(s.key, $event.target.value)"
                     />
-                    <span class="title-pct">%</span>
+                    <span class="title-pct">{{ s.unit }}</span>
                     <button
                       v-for="p in PRESETS"
                       :key="p"
@@ -266,7 +266,7 @@ function backToStatus() {
                       :class="{ active: Number(rowInput(s.key)) === p }"
                       @click="setPreset(s.key, p)"
                     >{{ p }}</button>
-                    <span class="title-default">原值 {{ s.default }}%</span>
+                    <span class="title-default">原值 {{ s.default }}{{ s.unit }}</span>
                   </div>
                   <div v-for="g in t.gates || []" :key="g.key" class="title-gate">
                     <label class="gate-label">
@@ -321,7 +321,7 @@ function backToStatus() {
               <li v-for="c in pending.changes" :key="c.key">
                 {{ c.name }}<template v-if="c.label"> · {{ c.label }}</template>：
                 <template v-if="c.kind === 'gate'">{{ c.fromText }} → {{ c.toText }}</template>
-                <template v-else>{{ c.from }}% → {{ c.to }}%</template>
+                <template v-else>{{ c.from }}{{ c.unit }} → {{ c.to }}{{ c.unit }}</template>
               </li>
             </ul>
 
