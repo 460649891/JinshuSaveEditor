@@ -17,6 +17,7 @@ const ack = ref(false)
 const busy = ref(false)
 const search = ref('')
 const edits = ref({})
+const gateEdits = ref({})
 
 const PRESETS = [0, 50, 80, 100]
 
@@ -40,6 +41,11 @@ const changed = computed(() => {
       const n = Number(raw)
       if (Number.isInteger(n) && n >= 0 && n <= 100 && n !== s.default) out[s.key] = n
     }
+    for (const g of t.gates || []) {
+      const desired = gateEdits.value[g.key]
+      if (desired === undefined) continue
+      if (desired !== g.enabled) out[g.key] = desired ? 1 : 0
+    }
   }
   return out
 })
@@ -53,6 +59,7 @@ function reset() {
   error.value = ''
   search.value = ''
   edits.value = {}
+  gateEdits.value = {}
 }
 
 async function refresh() {
@@ -67,10 +74,13 @@ async function refresh() {
     }
     catalog.value = res
     const next = {}
+    const nextGates = {}
     for (const t of res.titles || []) {
       for (const s of t.siteList || []) next[s.key] = s.default
+      for (const g of t.gates || []) nextGates[g.key] = !!g.enabled
     }
     edits.value = next
+    gateEdits.value = nextGates
   } catch (err) {
     error.value = String(err)
   } finally {
@@ -93,6 +103,10 @@ function setPreset(key, value) {
 
 function setEdit(key, value) {
   edits.value = { ...edits.value, [key]: value }
+}
+
+function setGate(key, value) {
+  gateEdits.value = { ...gateEdits.value, [key]: !!value }
 }
 
 function rowInput(key) {
@@ -197,7 +211,7 @@ function backToStatus() {
             </p>
 
             <p v-if="catalog.patched" class="patch-warn">
-              当前程序已应用过称号概率修改。如需再次调整，请先回滚到原始文件。
+              当前程序已应用过称号概率或隐藏条件修改。如需再次调整，请先回滚到原始文件。
             </p>
 
             <div v-if="catalog.patched" class="patch-bar">
@@ -223,6 +237,7 @@ function backToStatus() {
                     <div>
                       <h4>{{ t.name }}<span class="title-id">#{{ t.id }}</span></h4>
                       <p class="title-desc">{{ t.desc }}</p>
+                      <p v-for="note in t.notes || []" :key="note" class="title-note">{{ note }}</p>
                     </div>
                     <div class="title-prob">
                       <span class="title-sites">{{ t.siteList.length }} 处判定</span>
@@ -253,6 +268,21 @@ function backToStatus() {
                     >{{ p }}</button>
                     <span class="title-default">原值 {{ s.default }}%</span>
                   </div>
+                  <div v-for="g in t.gates || []" :key="g.key" class="title-gate">
+                    <label class="gate-label">
+                      <input
+                        type="checkbox"
+                        :checked="!!gateEdits[g.key]"
+                        :disabled="catalog.patched || g.conflict"
+                        @change="setGate(g.key, $event.target.checked)"
+                      />
+                      <span class="gate-tag">隐藏条件</span>
+                      <span>{{ g.label }}</span>
+                    </label>
+                    <span v-if="g.note" class="gate-note">{{ g.note }}</span>
+                    <span v-if="catalog.patched" class="gate-note">需回滚后重设</span>
+                    <span v-else-if="g.conflict" class="gate-note">当前字节与登记不符，暂不可用</span>
+                  </div>
                 </article>
                 <p v-if="!titles.length" class="patch-note">没有匹配的称号。</p>
               </div>
@@ -267,7 +297,7 @@ function backToStatus() {
                 </button>
               </div>
               <p class="patch-foot">
-                只改所选称号的所选判定点，其它判定点保持原样。修改对全部存档全局生效，并随游戏版本绑定。
+                只改所选称号的所选判定点/隐藏条件，其它内容保持原样。修改对全部存档全局生效，并随游戏版本绑定。
               </p>
             </template>
           </template>
@@ -280,8 +310,8 @@ function backToStatus() {
               <dt>目标文件</dt>
               <dd>{{ pending.file }}</dd>
               <template v-if="pending.action === 'apply'">
-                <dt>修改判定点</dt>
-                <dd>{{ pending.siteCount }} 处</dd>
+                <dt>修改内容</dt>
+                <dd>{{ pending.changeCount }} 处（判定点 {{ pending.siteCount }} · 隐藏条件 {{ pending.gateCount }}）</dd>
               </template>
               <dt>备份位置</dt>
               <dd>{{ pending.backupDir }}</dd>
@@ -289,7 +319,9 @@ function backToStatus() {
 
             <ul v-if="pending.changes && pending.changes.length" class="patch-list">
               <li v-for="c in pending.changes" :key="c.key">
-                {{ c.name }}<template v-if="c.label"> · {{ c.label }}</template>：{{ c.from }}% → {{ c.to }}%
+                {{ c.name }}<template v-if="c.label"> · {{ c.label }}</template>：
+                <template v-if="c.kind === 'gate'">{{ c.fromText }} → {{ c.toText }}</template>
+                <template v-else>{{ c.from }}% → {{ c.to }}%</template>
               </li>
             </ul>
 
@@ -509,6 +541,48 @@ function backToStatus() {
 .title-default {
   margin-left: auto;
   font-size: 10.5px;
+  color: var(--ink-faint);
+}
+
+.title-note {
+  margin: 3px 0 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: #8a5a1f;
+}
+
+.title-gate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.gate-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.gate-tag {
+  padding: 1px 5px;
+  font-size: 9.5px;
+  color: #8a5a1f;
+  background: rgba(138, 90, 31, 0.06);
+  border: 1px solid rgba(138, 90, 31, 0.3);
+  border-radius: 2px;
+}
+
+.gate-note {
+  flex: 1 1 100%;
+  font-size: 10.5px;
+  line-height: 1.5;
   color: var(--ink-faint);
 }
 

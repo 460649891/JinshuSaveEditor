@@ -17,7 +17,14 @@ import struct
 import subprocess
 import time
 
-from title_sites import GAME_FILE, GAME_SHA256, SITE_LABELS, TITLE_SITES
+from title_sites import (
+    GAME_FILE,
+    GAME_SHA256,
+    SITE_LABELS,
+    TITLE_GATES,
+    TITLE_NOTES,
+    TITLE_SITES,
+)
 
 BACKUP_DIR_NAME = "_jinshu_backup"
 PROCESS_NAME = "jshyl5_game.exe"
@@ -503,6 +510,8 @@ def _parse_title_settings(settings) -> list[tuple[int, int | None, int]]:
     parsed = []
     for key, value in settings.items():
         text = str(key)
+        if text.startswith("gate:"):
+            continue
         try:
             if ":" in text:
                 tid_text, index_text = text.split(":", 1)
@@ -523,6 +532,31 @@ def _parse_title_settings(settings) -> list[tuple[int, int | None, int]]:
             raise PatchError("概率必须是 0 到 100 之间的整数。")
         parsed.append((tid, index, pct))
     parsed.sort(key=lambda item: (item[0], -1 if item[1] is None else item[1]))
+    return parsed
+
+
+def _parse_gate_settings(settings) -> dict[str, bool]:
+    """解析 gate:<称号编号>:<条件序号> 形式的隐藏条件开关。"""
+    parsed: dict[str, bool] = {}
+    for key, value in settings.items():
+        text = str(key)
+        if not text.startswith("gate:"):
+            continue
+        parts = text.split(":")
+        if len(parts) != 3:
+            raise PatchError(f"隐藏条件参数无效：{key!r}")
+        try:
+            tid = int(parts[1])
+            index = int(parts[2])
+            enabled = int(value)
+        except (TypeError, ValueError) as exc:
+            raise PatchError(f"隐藏条件参数无效：{key!r}") from exc
+        gates = TITLE_GATES.get(tid) or []
+        if not 0 <= index < len(gates):
+            raise PatchError(f"称号 #{tid} 没有对应的隐藏条件。")
+        if enabled not in (0, 1):
+            raise PatchError("隐藏条件开关只能是 0 或 1。")
+        parsed[text] = bool(enabled)
     return parsed
 
 
@@ -554,14 +588,35 @@ def title_catalog(root: Path | str) -> dict:
                 "current": current,
                 "default": current if not patched else site.get("default", info["default"]),
             })
+        gates = []
+        for gate_index, gate in enumerate(TITLE_GATES.get(tid) or []):
+            expect = _hex_bytes(gate["expect"])
+            replace = _hex_bytes(gate["replace"])
+            try:
+                gate_off = _va_to_off(gate["va"])
+                current = blob[gate_off:gate_off + len(expect)]
+            except PatchError:
+                current = b""
+            enabled = current == replace
+            available = current in (expect, replace)
+            gates.append({
+                "key": f"gate:{tid}:{gate_index}",
+                "label": gate["label"],
+                "note": gate.get("note", ""),
+                "enabled": enabled,
+                "available": available,
+                "conflict": not available,
+            })
         items.append({
             "id": tid,
             "name": info["name"],
             "desc": info.get("desc", ""),
+            "notes": TITLE_NOTES.get(tid, []),
             "default": info["default"],
             "current": first_current if first_current is not None else info["default"],
             "sites": len(info["sites"]),
             "siteList": site_list,
+            "gates": gates,
         })
     return {
         "ok": True,
@@ -579,6 +634,7 @@ def _title_patches(blob: bytes, settings):
     changes = []
     slot = 0
     shared: dict[tuple[str, int], tuple[int, int, int]] = {}
+    gate_settings = _parse_gate_settings(settings)
     for tid, index, pct in _parse_title_settings(settings):
         info = TITLE_SITES[tid]
         sites = info["sites"]
@@ -648,6 +704,7 @@ def _title_patches(blob: bytes, settings):
                         "label": f"{info['name']} · {label} 概率判定",
                     })
             changes.append({
+                "kind": "pct",
                 "key": f"{tid}:{i}",
                 "id": tid,
                 "name": info["name"],
@@ -655,6 +712,37 @@ def _title_patches(blob: bytes, settings):
                 "from": from_value,
                 "to": pct,
             })
+
+    for key, enabled in sorted(gate_settings.items()):
+        if not enabled:
+            continue
+        parts = key.split(":")
+        tid = int(parts[1])
+        gate_index = int(parts[2])
+        gate = TITLE_GATES[tid][gate_index]
+        off = _va_to_off(gate["va"])
+        expect = _hex_bytes(gate["expect"])
+        replace = _hex_bytes(gate["replace"])
+        current = blob[off:off + len(expect)]
+        if current == replace:
+            continue
+        if current != expect:
+            raise PatchError(f"称号「{TITLE_SITES[tid]['name']}」的隐藏条件字节不符，已中止。")
+        patches.append({
+            "offset": off,
+            "expect": expect,
+            "replace": replace,
+            "label": f"{TITLE_SITES[tid]['name']} · {gate['label']}",
+        })
+        changes.append({
+            "kind": "gate",
+            "key": key,
+            "id": tid,
+            "name": TITLE_SITES[tid]["name"],
+            "label": gate["label"],
+            "fromText": "原版限制",
+            "toText": "已解除",
+        })
 
     # 关闭游戏自校验：把“校验失败才报错”的条件跳转改为无条件跳到成功分支
     selfcheck_off = _va_to_off(0x54D35F)
@@ -690,6 +778,9 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
             "file": str(path),
             "changes": [],
             "patchCount": 0,
+            "siteCount": 0,
+            "gateCount": 0,
+            "changeCount": 0,
             "backupDir": str(records[0]["_dir"]),
             "running": game_running(),
             "warnings": ["回滚会用备份覆盖当前游戏程序。"],
@@ -703,7 +794,9 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
         raise PatchError("游戏程序已被改动或版本不符，请先回滚到原始文件。")
     patches, changes = _title_patches(blob, settings)
     if not changes:
-        raise PatchError("没有需要应用的改动（所选概率与原值相同）。")
+        raise PatchError("没有需要应用的改动（所选概率/隐藏条件与原值相同）。")
+    site_count = sum(1 for change in changes if change.get("kind") == "pct")
+    gate_count = sum(1 for change in changes if change.get("kind") == "gate")
     token = secrets.token_hex(12)
     _TITLE_TOKENS[token] = {
         "kind": "title-apply",
@@ -720,12 +813,15 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
         "file": str(path),
         "changes": changes,
         "patchCount": len(patches),
-        "siteCount": len(changes),
+        "siteCount": site_count,
+        "gateCount": gate_count,
+        "changeCount": len(changes),
         "backupDir": str(_backup_root(root) / _stamp()),
         "running": game_running(),
         "warnings": [
             "修改的是游戏程序文件（不是存档），对所有存档全局生效。",
-            "只会改写所选称号的所选判定点，其它判定点保持原样。",
+            "只会改写所选称号的所选判定点/隐藏条件，其它内容保持原样。",
+            "隐藏条件属于非原版改动；取消隐藏条件需先回滚再重新设置。",
             "应用前会把原程序移动到备份目录，请勿手动删除备份。",
         ],
     }
@@ -797,7 +893,7 @@ def title_apply(root: Path | str, token: str) -> dict:
         "file": str(path),
         "backup": str(backup),
         "changes": record["changes"],
-        "message": "称号概率已应用，原程序已移入备份目录。",
+        "message": "称号概率/隐藏条件已应用，原程序已移入备份目录。",
     }
 
 
