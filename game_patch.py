@@ -423,6 +423,11 @@ DATA_VA = 0x6D1000
 DATA_RAW = 0x2D0200
 DATA_SIZE = 0xCD0
 CHECKSUM_VA = 0x6D13BC
+DEFENSE_POPUP_KEY = "fix:6-defense-popup"
+DEFENSE_POPUP_VA = 0x414242
+# 触发后从防守方读取称号编号，与语笑嫣然的防守提示使用同一角色指针。
+DEFENSE_POPUP_ORIGINAL = bytes.fromhex("8B 8D F4 ED FF FF")
+DEFENSE_POPUP_FIXED = bytes.fromhex("8B 8D 0C EE FF FF")
 
 _TITLE_TOKENS: dict[str, dict] = {}
 
@@ -475,6 +480,44 @@ def _target_path(root: Path) -> Path:
     return Path(root) / GAME_FILE
 
 
+def _can_fix_patched_title(records: list[dict], digest: str) -> bool:
+    return any(
+        record["_valid"]
+        and record.get("original_sha256") == GAME_SHA256
+        and record.get("patched_sha256") == digest
+        for record in records
+    )
+
+
+def _title_restore_record(records: list[dict], digest: str | None) -> dict | None:
+    return next(
+        (record for record in records if record.get("patched_sha256") == digest),
+        records[0] if records else None,
+    )
+
+
+def _append_defense_popup_fix(blob: bytes, patches: list[dict], changes: list[dict]) -> None:
+    off = _va_to_off(DEFENSE_POPUP_VA)
+    if blob[off:off + len(DEFENSE_POPUP_ORIGINAL)] != DEFENSE_POPUP_ORIGINAL:
+        raise PatchError("通微显化防御提示的指令与原版不符，可能已修复。")
+    label = "修复防御触发时的称号提示"
+    patches.append({
+        "offset": off,
+        "expect": DEFENSE_POPUP_ORIGINAL,
+        "replace": DEFENSE_POPUP_FIXED,
+        "label": label,
+    })
+    changes.append({
+        "kind": "fix",
+        "key": DEFENSE_POPUP_KEY,
+        "id": 6,
+        "name": TITLE_SITES[6]["name"],
+        "label": label,
+        "fromText": "读取攻击方称号",
+        "toText": "读取防守方称号",
+    })
+
+
 def _site_label(tid: int, index: int, site: dict, total: int) -> str:
     label = SITE_LABELS.get((tid, index))
     if label:
@@ -490,6 +533,32 @@ def _site_key(site: dict) -> tuple[str, int]:
     return "fld", site["fld"]
 
 
+def _site_owners() -> dict[tuple[str, int], dict[tuple[int, int], str]]:
+    owners = {}
+    for tid, title in TITLE_SITES.items():
+        for index, site in enumerate(title["sites"]):
+            owners.setdefault(_site_key(site), {})[tid, index] = f"#{tid} {title['name']}"
+    return owners
+
+
+def _site_unit(site: dict) -> str:
+    return "百分点" if "fadd" in site else "%"
+
+
+def _site_default(blob: bytes, site: dict, fallback: int) -> int:
+    fallback = site.get("default", fallback)
+    if "imm" in site:
+        return fallback
+    try:
+        # fld/fadd 补丁只重定向操作数，登记的共享常量仍保存原值。
+        original = _read_float(blob, site["const"])
+        if 0 <= original <= 100:
+            return round(original)
+    except (PatchError, struct.error):
+        pass
+    return fallback
+
+
 def _site_value(blob: bytes, site: dict, fallback: int) -> int:
     try:
         if "imm" in site:
@@ -500,7 +569,7 @@ def _site_value(blob: bytes, site: dict, fallback: int) -> int:
             return int(round(_read_float(blob, operand)))
         operand = _fld_operand(blob, site["fld"])
         return int(round(_read_float(blob, operand)))
-    except (PatchError, struct.error):
+    except (PatchError, struct.error, ValueError, OverflowError):
         return fallback
 
 
@@ -510,7 +579,7 @@ def _parse_title_settings(settings) -> list[tuple[int, int | None, int]]:
     parsed = []
     for key, value in settings.items():
         text = str(key)
-        if text.startswith("gate:"):
+        if text.startswith("gate:") or text == DEFENSE_POPUP_KEY:
             continue
         try:
             if ":" in text:
@@ -571,23 +640,30 @@ def title_catalog(root: Path | str) -> dict:
     patched = digest != GAME_SHA256
     if len(blob) != 3100160:
         return {"ok": False, "error": "游戏程序大小与预期不符，已拒绝修改。"}
+    records = _records(root, TITLE_TARGET_ID)
+    restore_record = _title_restore_record(records, digest)
+    popup_off = _va_to_off(DEFENSE_POPUP_VA)
+    popup_bytes = blob[popup_off:popup_off + len(DEFENSE_POPUP_ORIGINAL)]
     items = []
+    owners = _site_owners()
     for tid in sorted(TITLE_SITES):
         info = TITLE_SITES[tid]
         site_list = []
         first_current = None
         for index, site in enumerate(info["sites"]):
             current = max(0, min(100, _site_value(blob, site, info["default"])))
+            key = _site_key(site)
             if first_current is None:
                 first_current = current
             site_list.append({
                 "index": index,
                 "key": f"{tid}:{index}",
                 "label": _site_label(tid, index, site, len(info["sites"])),
-                "kind": _site_key(site)[0],
-                "unit": site.get("unit", "%"),
+                "kind": key[0],
+                "unit": _site_unit(site),
                 "current": current,
-                "default": current if not patched else site.get("default", info["default"]),
+                "default": _site_default(blob, site, info["default"]) if patched else current,
+                "sharedWith": [name for ref, name in owners[key].items() if ref != (tid, index)],
             })
         gates = []
         for gate_index, gate in enumerate(TITLE_GATES.get(tid) or []):
@@ -623,7 +699,13 @@ def title_catalog(root: Path | str) -> dict:
         "ok": True,
         "file": str(path),
         "patched": patched,
-        "backupAvailable": bool(_records(root, TITLE_TARGET_ID)),
+        "backupAvailable": bool(restore_record and restore_record["_valid"]),
+        "defensePopup": {
+            "key": DEFENSE_POPUP_KEY,
+            "applied": popup_bytes == DEFENSE_POPUP_FIXED,
+            "available": popup_bytes == DEFENSE_POPUP_ORIGINAL
+            and (not patched or _can_fix_patched_title(records, digest)),
+        },
         "running": game_running(),
         "titles": items,
     }
@@ -635,6 +717,7 @@ def _title_patches(blob: bytes, settings):
     changes = []
     slot = 0
     shared: dict[tuple[str, int], tuple[int, int, int]] = {}
+    owners = _site_owners()
     gate_settings = _parse_gate_settings(settings)
     for tid, index, pct in _parse_title_settings(settings):
         info = TITLE_SITES[tid]
@@ -644,9 +727,6 @@ def _title_patches(blob: bytes, settings):
             site = sites[i]
             key = _site_key(site)
             label = _site_label(tid, i, site, len(sites))
-            from_value = _site_value(blob, site, info["default"])
-            if pct == from_value:
-                continue
             if key in shared:
                 owner_tid, owner_index, owner_pct = shared[key]
                 if owner_pct != pct:
@@ -661,6 +741,9 @@ def _title_patches(blob: bytes, settings):
                     )
                 continue
             shared[key] = (tid, i, pct)
+            from_value = _site_value(blob, site, info["default"])
+            if pct == from_value:
+                continue
             if "imm" in site:
                 off = _imm_offset(blob, site["imm"])
                 expect = blob[off:off + 6]
@@ -710,7 +793,8 @@ def _title_patches(blob: bytes, settings):
                 "id": tid,
                 "name": info["name"],
                 "label": label,
-                "unit": site.get("unit", "%"),
+                "unit": _site_unit(site),
+                "sharedWith": [name for ref, name in owners[key].items() if ref != (tid, i)],
                 "from": from_value,
                 "to": pct,
             })
@@ -746,6 +830,14 @@ def _title_patches(blob: bytes, settings):
             "toText": "已解除",
         })
 
+    if settings.get(DEFENSE_POPUP_KEY, 0) not in (0, 1):
+        raise PatchError("防御提示修复开关只能是 0 或 1。")
+    chance_or_gate_changed = bool(changes)
+    if settings.get(DEFENSE_POPUP_KEY):
+        _append_defense_popup_fix(blob, patches, changes)
+    if not chance_or_gate_changed:
+        return patches, changes
+
     # 关闭游戏自校验：把“校验失败才报错”的条件跳转改为无条件跳到成功分支
     selfcheck_off = _va_to_off(0x54D35F)
     selfcheck_expect = blob[selfcheck_off:selfcheck_off + 6]
@@ -761,17 +853,24 @@ def _title_patches(blob: bytes, settings):
 
 
 def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
-    """校验并暂存一次称号概率修改，返回确认令牌。"""
-    if action not in ("apply", "restore"):
+    """校验并暂存一次称号修改或回滚，返回确认令牌。"""
+    if action not in ("apply", "fix-popup", "restore"):
         raise PatchError("未知操作。")
     root = Path(root)
     path = _target_path(root)
     if action == "restore":
-        records = _records(root, TITLE_TARGET_ID)
-        if not records or not records[0]["_valid"]:
+        source_sha = _sha256(path.read_bytes()) if path.is_file() else None
+        latest = _title_restore_record(_records(root, TITLE_TARGET_ID), source_sha)
+        if not latest or not latest["_valid"]:
             raise PatchError("没有可用的备份记录，无法回滚。")
         token = secrets.token_hex(12)
-        _TITLE_TOKENS[token] = {"kind": "title-restore", "root": str(root), "at": time.time()}
+        _TITLE_TOKENS[token] = {
+            "kind": "title-restore",
+            "root": str(root),
+            "at": time.time(),
+            "source_sha": source_sha,
+            "backup_dir": latest["_dir"],
+        }
         return {
             "ok": True,
             "token": token,
@@ -783,29 +882,39 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
             "siteCount": 0,
             "gateCount": 0,
             "changeCount": 0,
-            "backupDir": str(records[0]["_dir"]),
+            "backupDir": str(latest["_dir"]),
             "running": game_running(),
-            "warnings": ["回滚会用备份覆盖当前游戏程序。"],
+            "warnings": ["回滚会恢复到此备份创建时的状态。"],
         }
-    if not isinstance(settings, dict) or not settings:
-        raise PatchError("修改参数无效。")
     if not path.is_file():
         raise PatchError("未找到 jshyl5_game.exe。")
     blob = path.read_bytes()
-    if _sha256(blob) != GAME_SHA256:
-        raise PatchError("游戏程序已被改动或版本不符，请先回滚到原始文件。")
-    patches, changes = _title_patches(blob, settings)
+    source_sha = _sha256(blob)
+    if action == "fix-popup":
+        if source_sha != GAME_SHA256 and not _can_fix_patched_title(_records(root, TITLE_TARGET_ID), source_sha):
+            raise PatchError("当前文件与原版或已验证的补丁备份记录不符，无法应用提示修复。")
+        patches, changes = [], []
+        _append_defense_popup_fix(blob, patches, changes)
+    else:
+        if not isinstance(settings, dict) or not settings:
+            raise PatchError("修改参数无效。")
+        if source_sha != GAME_SHA256:
+            raise PatchError("游戏程序已被改动或版本不符，请先回滚到原始文件。")
+        patches, changes = _title_patches(blob, settings)
     if not changes:
         raise PatchError("没有需要应用的改动（所选概率与原值相同）。")
     site_count = sum(1 for change in changes if change.get("kind") == "pct")
     gate_count = sum(1 for change in changes if change.get("kind") == "gate")
     token = secrets.token_hex(12)
+    backup_dir = _backup_root(root) / _stamp()
     _TITLE_TOKENS[token] = {
         "kind": "title-apply",
         "root": str(root),
         "at": time.time(),
         "patches": patches,
         "changes": changes,
+        "source_sha": source_sha,
+        "backup_dir": backup_dir,
     }
     return {
         "ok": True,
@@ -818,12 +927,12 @@ def title_prepare(root: Path | str, settings, action: str = "apply") -> dict:
         "siteCount": site_count,
         "gateCount": gate_count,
         "changeCount": len(changes),
-        "backupDir": str(_backup_root(root) / _stamp()),
+        "backupDir": str(backup_dir),
         "running": game_running(),
         "warnings": [
-            "修改的是游戏程序文件（不是存档），对所有存档全局生效。",
-            "只会改写所选称号的所选判定点，其它内容保持原样。",
-            "应用前会把原程序移动到备份目录，请勿手动删除备份。",
+            "游戏程序修改对所有存档生效。",
+            "这次修复会保留当前的称号概率。" if action == "fix-popup" else "确认所选的称号修改后再应用。",
+            "应用前会把当前程序移动到备份目录，可从该备份恢复。",
         ],
     }
 
@@ -846,8 +955,9 @@ def title_apply(root: Path | str, token: str) -> dict:
         raise PatchError("检测到游戏正在运行，请先退出游戏再修改。")
     path = _target_path(root)
     original = path.read_bytes()
-    if _sha256(original) != GAME_SHA256:
-        raise PatchError("游戏程序已被改动，已中止。")
+    source_sha = record["source_sha"]
+    if _sha256(original) != source_sha:
+        raise PatchError("游戏程序在确认前发生变化，请重新发起操作。")
     patched = bytearray(original)
     for patch in record["patches"]:
         at = patch["offset"]
@@ -857,16 +967,29 @@ def title_apply(root: Path | str, token: str) -> dict:
     _repair_checksum(patched)
     patched = bytes(patched)
 
-    folder = _backup_root(root) / _stamp()
+    patched_sha = _sha256(patched)
+    folder = record["backup_dir"]
     folder.mkdir(parents=True, exist_ok=False)
     backup = folder / path.name
     shutil.move(str(path), str(backup))
-    if not backup.is_file() or _sha256(backup.read_bytes()) != GAME_SHA256:
-        raise PatchError("备份校验失败，已停止修改。")
     try:
+        if _sha256(backup.read_bytes()) != source_sha:
+            raise PatchError("备份校验失败，已停止修改。")
         _write_atomic(path, patched)
-        if _sha256(path.read_bytes()) != _sha256(patched):
+        if _sha256(path.read_bytes()) != patched_sha:
             raise PatchError("写入后校验失败。")
+        manifest = {
+            "schema": 1,
+            "target": TITLE_TARGET_ID,
+            "label": "称号特效概率",
+            "file": path.name,
+            "original_sha256": source_sha,
+            "patched_sha256": patched_sha,
+            "changes": record["changes"],
+            "backup": backup.name,
+            "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _write_atomic(folder / "record.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
     except BaseException:
         try:
             if path.exists():
@@ -875,26 +998,12 @@ def title_apply(root: Path | str, token: str) -> dict:
         finally:
             pass
         raise
-    (folder / "record.json").write_text(
-        json.dumps({
-            "schema": 1,
-            "target": TITLE_TARGET_ID,
-            "label": "称号特效概率",
-            "file": path.name,
-            "original_sha256": GAME_SHA256,
-            "patched_sha256": _sha256(patched),
-            "changes": record["changes"],
-            "backup": backup.name,
-            "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
     return {
         "ok": True,
         "file": str(path),
         "backup": str(backup),
         "changes": record["changes"],
-        "message": "称号概率已应用，原程序已移入备份目录。",
+        "message": "称号修改已应用，修改前的程序已移入备份目录。",
     }
 
 
@@ -905,15 +1014,18 @@ def title_restore(root: Path | str, token: str) -> dict:
         raise PatchError("操作类型不匹配。")
     if game_running():
         raise PatchError("检测到游戏正在运行，请先退出游戏再回滚。")
-    records = _records(root, TITLE_TARGET_ID)
-    if not records or not records[0]["_valid"]:
-        raise PatchError("没有可用的备份记录。")
     path = _target_path(root)
-    latest = records[0]
+    source_sha = _sha256(path.read_bytes()) if path.is_file() else None
+    if source_sha != record["source_sha"]:
+        raise PatchError("游戏程序在确认前发生变化，请重新发起回滚。")
+    latest = _title_restore_record(_records(root, TITLE_TARGET_ID), source_sha)
+    if not latest or not latest["_valid"] or latest["_dir"] != record["backup_dir"]:
+        raise PatchError("备份记录已变化，请重新发起回滚。")
     backup = latest["_backup"]
     if path.exists():
         shutil.move(str(path), str(latest["_dir"] / f"patched-{_stamp()}-{path.name}"))
     shutil.move(str(backup), str(path))
-    if _sha256(path.read_bytes()) != GAME_SHA256:
+    if _sha256(path.read_bytes()) != latest["original_sha256"]:
         raise PatchError("回滚后校验失败。")
-    return {"ok": True, "file": str(path), "message": "已恢复原始游戏程序。"}
+    message = "已恢复原始游戏程序。" if latest["original_sha256"] == GAME_SHA256 else "已恢复到应用修复前的游戏程序。"
+    return {"ok": True, "file": str(path), "message": message}

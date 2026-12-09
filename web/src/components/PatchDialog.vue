@@ -18,10 +18,12 @@ const busy = ref(false)
 const search = ref('')
 const edits = ref({})
 const gateEdits = ref({})
+const fixDefensePopup = ref(false)
 
 const PRESETS = [0, 50, 80, 100]
 
 const allTitles = computed(() => (catalog.value && catalog.value.titles) || [])
+const popupSites = computed(() => allTitles.value.find((title) => title.id === 6)?.siteList || [])
 
 const titles = computed(() => {
   const list = allTitles.value
@@ -32,24 +34,35 @@ const titles = computed(() => {
   )
 })
 
-const changed = computed(() => {
-  const out = {}
+const requested = computed(() => {
+  const settings = {}
+  let count = 0
   for (const t of allTitles.value) {
     for (const s of t.siteList || []) {
       const raw = edits.value[s.key]
       if (raw === undefined || raw === null || raw === '') continue
       const n = Number(raw)
-      if (Number.isInteger(n) && n >= 0 && n <= 100 && n !== s.default) out[s.key] = n
+      if (!Number.isInteger(n) || n < 0 || n > 100) continue
+      settings[s.key] = n
+      if (n !== s.default) count += 1
     }
     for (const g of t.gates || []) {
       const desired = gateEdits.value[g.key]
       if (desired === undefined) continue
-      if (desired !== g.enabled) out[g.key] = desired ? 1 : 0
+      if (desired !== g.enabled) {
+        settings[g.key] = desired ? 1 : 0
+        count += 1
+      }
     }
   }
-  return out
+  const popup = catalog.value?.defensePopup
+  if (fixDefensePopup.value && popup?.available && !catalog.value.patched) {
+    settings[popup.key] = 1
+    count += 1
+  }
+  return { settings, count }
 })
-const changeCount = computed(() => Object.keys(changed.value).length)
+const changeCount = computed(() => requested.value.count)
 
 function reset() {
   mode.value = 'status'
@@ -60,6 +73,7 @@ function reset() {
   search.value = ''
   edits.value = {}
   gateEdits.value = {}
+  fixDefensePopup.value = false
 }
 
 async function refresh() {
@@ -73,14 +87,13 @@ async function refresh() {
       return
     }
     catalog.value = res
-    const next = {}
     const nextGates = {}
     for (const t of res.titles || []) {
-      for (const s of t.siteList || []) next[s.key] = s.default
       for (const g of t.gates || []) nextGates[g.key] = !!g.enabled
     }
-    edits.value = next
+    edits.value = {}
     gateEdits.value = nextGates
+    fixDefensePopup.value = false
   } catch (err) {
     error.value = String(err)
   } finally {
@@ -97,10 +110,6 @@ watch(
   },
 )
 
-function setPreset(key, value) {
-  edits.value = { ...edits.value, [key]: value }
-}
-
 function setEdit(key, value) {
   edits.value = { ...edits.value, [key]: value }
 }
@@ -109,17 +118,17 @@ function setGate(key, value) {
   gateEdits.value = { ...gateEdits.value, [key]: !!value }
 }
 
-function rowInput(key) {
-  const raw = edits.value[key]
-  return raw === undefined || raw === null ? '' : raw
+function rowInput(site) {
+  return edits.value[site.key] ?? site.default
 }
 
-async function prepareApply() {
-  if (busy.value || !changeCount.value) return
+async function prepareApply(action = 'apply') {
+  if (busy.value || (action === 'apply' && !changeCount.value)) return
   busy.value = true
   error.value = ''
   try {
-    const res = await call('title_patch_prepare', changed.value, 'apply')
+    const settings = action === 'apply' ? requested.value.settings : {}
+    const res = await call('title_patch_prepare', settings, action)
     if (!res.ok) {
       error.value = res.error || '无法发起修改。'
       return
@@ -192,7 +201,7 @@ function backToStatus() {
         <header class="modal-head">
           <div class="modal-title-wrap">
             <h3>称号特效概率</h3>
-            <p>直接改写游戏程序里的概率判定；应用前自动移动备份，可随时回滚。</p>
+            <p>调整称号概率与提示。应用前自动备份游戏程序。</p>
           </div>
           <button class="modal-x" title="关闭" @click="$emit('close')">×</button>
         </header>
@@ -211,11 +220,30 @@ function backToStatus() {
             </p>
 
             <p v-if="catalog.patched" class="patch-warn">
-              当前程序已应用过称号概率修改。如需再次调整，请先回滚到原始文件。
+              当前程序已应用称号补丁。重新调整概率前请回滚到原始文件。
             </p>
 
+            <div v-if="catalog.patched && catalog.defensePopup" class="title-gate">
+              <span class="gate-label">通微显化防御提示</span>
+              <span v-for="site in popupSites" :key="site.key" class="gate-note">
+                {{ site.label }} {{ site.current }}{{ site.unit }}
+              </span>
+              <span v-if="catalog.defensePopup.applied" class="gate-note">已修复</span>
+              <button
+                v-else-if="catalog.defensePopup.available"
+                class="btn tiny"
+                :disabled="busy || catalog.running"
+                @click="prepareApply('fix-popup')"
+              >修复防御提示</button>
+              <span v-else class="gate-note">当前文件无法验证</span>
+            </div>
+
             <div v-if="catalog.patched" class="patch-bar">
-              <button class="btn tiny ghost" :disabled="busy" @click="prepareRestore">
+              <button
+                class="btn tiny ghost"
+                :disabled="busy || catalog.running || !catalog.backupAvailable"
+                @click="prepareRestore"
+              >
                 从备份回滚
               </button>
             </div>
@@ -255,7 +283,7 @@ function backToStatus() {
                       min="0"
                       max="100"
                       step="5"
-                      :value="rowInput(s.key)"
+                      :value="rowInput(s)"
                       @input="setEdit(s.key, $event.target.value)"
                     />
                     <span class="title-pct">{{ s.unit }}</span>
@@ -263,10 +291,19 @@ function backToStatus() {
                       v-for="p in PRESETS"
                       :key="p"
                       class="btn tiny ghost preset"
-                      :class="{ active: Number(rowInput(s.key)) === p }"
-                      @click="setPreset(s.key, p)"
+                      :class="{ active: Number(rowInput(s)) === p }"
+                      @click="setEdit(s.key, p)"
                     >{{ p }}</button>
+                    <span v-if="s.sharedWith?.length" class="site-shared" :title="s.sharedWith.join('、')">
+                      与 {{ s.sharedWith.length }} 个称号共用
+                    </span>
                     <span class="title-default">原值 {{ s.default }}{{ s.unit }}</span>
+                  </div>
+                  <div v-if="t.id === 6 && catalog.defensePopup.available" class="title-gate">
+                    <label class="gate-label">
+                      <input v-model="fixDefensePopup" type="checkbox" />
+                      <span>修复防御触发时的称号提示</span>
+                    </label>
                   </div>
                   <div v-for="g in t.gates || []" :key="g.key" class="title-gate">
                     <label class="gate-label">
@@ -290,14 +327,14 @@ function backToStatus() {
               <div class="patch-bar end">
                 <button
                   class="btn tiny"
-                  :disabled="busy || !changeCount"
-                  @click="prepareApply"
+                  :disabled="busy || catalog.running || !changeCount"
+                  @click="prepareApply()"
                 >
                   应用修改（{{ changeCount }} 处）
                 </button>
               </div>
               <p class="patch-foot">
-                只改所选称号的所选判定点，其它内容保持原样。修改对全部存档全局生效，并随游戏版本绑定。
+                修改对全部存档生效。共用判定点会同时影响确认页列出的称号。
               </p>
             </template>
           </template>
@@ -320,8 +357,11 @@ function backToStatus() {
             <ul v-if="pending.changes && pending.changes.length" class="patch-list">
               <li v-for="c in pending.changes" :key="c.key">
                 {{ c.name }}<template v-if="c.label"> · {{ c.label }}</template>：
-                <template v-if="c.kind === 'gate'">{{ c.fromText }} → {{ c.toText }}</template>
+                <template v-if="c.kind === 'gate' || c.kind === 'fix'">{{ c.fromText }} → {{ c.toText }}</template>
                 <template v-else>{{ c.from }}{{ c.unit }} → {{ c.to }}{{ c.unit }}</template>
+                <small v-if="c.sharedWith?.length" class="change-shared">
+                  同时影响 {{ c.sharedWith.join('、') }}
+                </small>
               </li>
             </ul>
 
@@ -331,7 +371,7 @@ function backToStatus() {
 
             <label class="patch-ack">
               <input v-model="ack" type="checkbox" />
-              <span>我已退出游戏，并知悉原文件会被移入上述备份目录。</span>
+              <span>我已退出游戏，并确认执行上述操作。</span>
             </label>
 
             <div class="patch-confirm-actions">
@@ -542,6 +582,16 @@ function backToStatus() {
   margin-left: auto;
   font-size: 10.5px;
   color: var(--ink-faint);
+}
+
+.site-shared,
+.change-shared {
+  color: var(--ink-soft);
+  font-size: 11px;
+}
+
+.change-shared {
+  display: block;
 }
 
 .title-note {
